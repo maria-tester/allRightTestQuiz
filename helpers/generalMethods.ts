@@ -1,7 +1,8 @@
 import { expect } from '@playwright/test';
-import type { Page, ConsoleMessage } from '@playwright/test';
+import type { Page, ConsoleMessage, APIRequestContext } from '@playwright/test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { TestData } from './testData';
 
 export interface NetworkEntry {
   index: number;
@@ -11,7 +12,6 @@ export interface NetworkEntry {
   status?: number;
   resourceType?: string;
   timestamp: string;
-  /** Only captured for non-GET calls to '/api/'. */
   body?: string;
 }
 
@@ -61,16 +61,6 @@ export class NetworkRecorder {
   getResponses(): NetworkEntry[] {
     return this.entries.filter((e) => e.type === 'response');
   }
-
-  saveToFile(logsDir: string, quizUrl: string): string {
-    fs.mkdirSync(logsDir, { recursive: true });
-    const file = path.join(logsDir, `network-log-${Date.now()}.json`);
-    fs.writeFileSync(
-      file,
-      JSON.stringify({ startedAt: new Date().toISOString(), quizUrl, requests: this.entries }, null, 2),
-    );
-    return file;
-  }
 }
 
 export interface ConsoleEntry {
@@ -103,7 +93,6 @@ const IGNORED_CONSOLE_PATTERNS = [
   /app id not set/i,
   /invalid user_hash/i,
   /a listener indicated an asynchronous response/i,
-  // generic message Chrome logs for every failed resource load (e.g. the known .webm 404s) — no URL, can't check it below
   /failed to load resource/i,
 ];
 
@@ -113,7 +102,10 @@ function isCriticalConsoleMessage(text: string): boolean {
 
 function isCriticalNetworkFailure(url: string, status: number, firstPartyOrigin: string): boolean {
   if (status < 400) return false;
-  if (/\.webm(\?|$)/i.test(url)) return false; // known missing media assets, not critical
+  if (/\.webm(\?|$)/i.test(url)) return false;
+  // Missing .webm files redirect here (301 -> 302 -> /uk/not-found) before 404ing — same known
+  // video-asset issue as above, just caught one hop later in the redirect chain.
+  if (/\/uk\/not-found$/i.test(url)) return false;
 
   try {
     return new URL(url).origin === firstPartyOrigin;
@@ -122,7 +114,7 @@ function isCriticalNetworkFailure(url: string, status: number, firstPartyOrigin:
   }
 }
 
-export function assertNoCriticalErrors(
+export function checkCriticalErrors(
   network: NetworkRecorder,
   consoleLog: ConsoleRecorder,
   firstPartyOrigin: string,
@@ -146,22 +138,78 @@ export function assertNoCriticalErrors(
   ).toHaveLength(0);
 }
 
-// Best-effort guess: the last successful, same-origin, non-GET /api/ call. Tighten to an exact URL once confirmed.
-export function findLikelyCompletionRequest(
+export interface UserCreation {
+  userId: string | number;
+  goToUrl?: string;
+  raw: NetworkEntry;
+}
+
+export function extractUserCreation(
   entries: readonly NetworkEntry[],
   firstPartyOrigin: string,
-): NetworkEntry | undefined {
-  const candidates = entries.filter((entry) => {
-    if (entry.type !== 'response' || entry.method === 'GET' || entry.status === undefined) return false;
-    if (entry.status < 200 || entry.status >= 300) return false;
-
+): UserCreation | undefined {
+  const entry = entries.find((e) => {
+    if (e.type !== 'response' || e.method !== 'POST' || e.status === undefined) return false;
+    if (e.status < 200 || e.status >= 300) return false;
     try {
-      const parsed = new URL(entry.url);
-      return parsed.origin === firstPartyOrigin && parsed.pathname.includes('/api/');
+      const parsed = new URL(e.url);
+      return parsed.origin === firstPartyOrigin && parsed.pathname === '/api/v1/users';
     } catch {
       return false;
     }
   });
+  if (!entry?.body) return undefined;
 
-  return candidates.at(-1);
+  try {
+    const parsed = JSON.parse(entry.body);
+    const userId = parsed?.data?.id;
+    if (userId === undefined || userId === null) return undefined;
+    return { userId, goToUrl: parsed?.meta?.['go-to'], raw: entry };
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractUserIdFromRequests(
+  entries: readonly NetworkEntry[],
+  firstPartyOrigin: string,
+): string | undefined {
+  for (const entry of entries) {
+    try {
+      if (new URL(entry.url).origin !== firstPartyOrigin) continue;
+    } catch {
+      continue;
+    }
+    const match = entry.url.match(/(?:user_id|student_id)(?:%5D|\])=(\d+)/i);
+    if (match) return match[1];
+  }
+  return undefined;
+}
+
+export function saveCompletionEvidence(logsDir: string, testData: TestData, completionData: unknown): string {
+  fs.mkdirSync(logsDir, { recursive: true });
+  const file = path.join(logsDir, `completion-${testData.tag}.json`);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ savedAt: new Date().toISOString(), testData, completionData }, null, 2),
+  );
+  return file;
+}
+
+export interface ApiVerificationResult {
+  ok: boolean;
+  status: number;
+  body: string;
+}
+
+export async function verifyUserExistsViaAdminToken(
+  request: APIRequestContext,
+  firstPartyOrigin: string,
+  userId: string | number,
+  adminToken: string,
+): Promise<ApiVerificationResult> {
+  const url = `${firstPartyOrigin}/api/v1/users/${userId}`;
+  const response = await request.get(url, { headers: { 'X-Auth-Token': adminToken } });
+  const body = await response.text().catch(() => '');
+  return { ok: response.ok(), status: response.status(), body };
 }

@@ -5,25 +5,20 @@
   "main": "index.js",
   "scripts": {
     "test": "playwright test",
-    "test:smoke": "playwright test tests/smoke.spec.ts",
-    "test:e2e": "playwright test tests/quiz-completion.spec.ts",
+    "test:quiz-smoke": "playwright test tests/quizFeature/quiz.smoke.spec.ts",
+    "test:quiz-full": "playwright test tests/quizFeature/quiz.full.spec.ts",
+    "test:quiz": "playwright test tests/quizFeature",
     "typecheck": "tsc --noEmit"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/maria-tester/allRightTestQuiz.git"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "type": "commonjs",
-  "bugs": {
-    "url": "https://github.com/maria-tester/allRightTestQuiz/issues"
-  },
-  "homepage": "https://github.com/maria-tester/allRightTestQuiz#readme",
   "devDependencies": {
     "@playwright/test": "^1.61.1",
     "@types/node": "^26.1.1",
+    "dotenv": "^17.4.2",
     "typescript": "^7.0.2"
   }
 }

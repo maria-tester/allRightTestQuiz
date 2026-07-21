@@ -1,10 +1,30 @@
+import { expect } from '@playwright/test';
 import type { Page, Locator } from '@playwright/test';
 import type { TestData } from '../helpers/testData';
 
-const ACTION_TIMEOUT_MS = 15_000;
+const COMPLETION_URL_PATTERNS = [
+  /thank-you/i,
+  /success/i,
+  /confirm/i,
+  /booked/i,
+  /complete/i,
+  /welcome/i,
+  /request-gotten/i,
+  /\/go\//i,
+  /sign-up\/short\b/i,
+  /lesson-time-select/i,
+];
 
-// Not tied to any specific URL from the current A/B variant.
-const COMPLETION_URL_PATTERNS = [/thank-you/i, /success/i, /confirm/i, /booked/i, /complete/i, /welcome/i];
+const modalBodySelector = '[class*="ui-modal__body"]';
+const modalOptionButtonSelector = 'button[type="button"]';
+const optionSelector =
+  '[role="radio"]:visible, [role="checkbox"]:visible, [role="option"]:visible, input[type="radio"]:visible, input[type="checkbox"]:visible';
+const textInputSelector =
+  'input[type="text"]:visible, input[type="email"]:visible, input[type="tel"]:visible, input:not([type]):visible, textarea:visible, [contenteditable="true"]:visible, [role="textbox"]:visible';
+const continueButtonSelector = 'button, [role="button"]';
+const continueButtonTextPattern = /continue|next|start|book|далі|продовжити|почати|забронювати|бронювати/i;
+const allElementsSelector = 'body *';
+const nestedInteractiveSelector = 'input, textarea, button, a[href]';
 
 export interface StepSnapshot {
   url: string;
@@ -16,9 +36,14 @@ export function snapshotsDiffer(a: StepSnapshot, b: StepSnapshot): boolean {
 }
 
 export class QuizPage {
+  private siblingGroupAttempts = new Map<string, number>();
+  private quizPathPrefix = '';
+
   constructor(private readonly page: Page) {}
 
   async open(url: string): Promise<void> {
+    const { pathname } = new URL(url);
+    this.quizPathPrefix = pathname.slice(0, pathname.lastIndexOf('/') + 1);
     await this.page.goto(url, { waitUntil: 'domcontentloaded' });
   }
 
@@ -27,7 +52,8 @@ export class QuizPage {
   }
 
   isComplete(): boolean {
-    return COMPLETION_URL_PATTERNS.some((pattern) => pattern.test(this.url()));
+    if (COMPLETION_URL_PATTERNS.some((pattern) => pattern.test(this.url()))) return true;
+    return this.quizPathPrefix !== '' && !this.url().includes(this.quizPathPrefix);
   }
 
   async snapshot(): Promise<StepSnapshot> {
@@ -35,7 +61,7 @@ export class QuizPage {
     return { url: this.page.url(), bodyText };
   }
 
-  async waitForChange(before: StepSnapshot, timeoutMs = ACTION_TIMEOUT_MS): Promise<boolean> {
+  async waitForChange(before: StepSnapshot, timeoutMs = 15_000): Promise<boolean> {
     try {
       await this.page.waitForFunction(
         ({ prevUrl, prevText }) =>
@@ -53,27 +79,48 @@ export class QuizPage {
     await this.page.screenshot({ path, fullPage: true }).catch(() => {});
   }
 
-  // Returns false if nothing recognizable was found (caller should stop).
   async performNextAction(testData: TestData): Promise<boolean> {
-    if (await this.clickFirstOption()) {
-      await this.clickContinueIfPresent();
-      return true;
+    try {
+      if (await this.clickFirstModalOption()) {
+        return true;
+      }
+      if (await this.clickFirstOption()) {
+        await this.clickContinueIfPresent();
+        return true;
+      }
+      if (await this.fillFirstTextInput(testData)) {
+        await this.clickContinueIfPresent();
+        return true;
+      }
+      if (await this.clickContinueIfPresent()) {
+        return true;
+      }
+      if (await this.clickFirstSiblingGroupOption()) {
+        await this.clickContinueIfPresent();
+        return true;
+      }
+      return await this.clickContinueIfPresent();
+    } catch (error) {
+      if (error instanceof Error && /execution context was destroyed/i.test(error.message)) {
+        return true;
+      }
+      throw error;
     }
-    if (await this.fillFirstTextInput(testData)) {
-      await this.clickContinueIfPresent();
-      return true;
-    }
-    if (await this.clickFirstSiblingGroupOption()) {
-      await this.clickContinueIfPresent();
-      return true;
-    }
-    return this.clickContinueIfPresent();
+  }
+
+  private async clickFirstModalOption(): Promise<boolean> {
+    const modalBody = this.page.locator(modalBodySelector).first();
+    if (!(await modalBody.isVisible({ timeout: 500 }).catch(() => false))) return false;
+
+    const option = modalBody.locator(modalOptionButtonSelector).first();
+    if ((await option.count()) === 0) return false;
+
+    await option.click({ timeout: 3_000 }).catch(() => {});
+    return true;
   }
 
   private optionLocator(): Locator {
-    return this.page.locator(
-      '[role="radio"], [role="checkbox"], [role="option"], input[type="radio"], input[type="checkbox"]',
-    );
+    return this.page.locator(optionSelector);
   }
 
   private async clickFirstOption(): Promise<boolean> {
@@ -81,110 +128,192 @@ export class QuizPage {
     if ((await this.optionLocator().count()) === 0) return false;
 
     await option.scrollIntoViewIfNeeded().catch(() => {});
-    await option.click({ timeout: ACTION_TIMEOUT_MS });
-    console.log('Action: clicked first option-like element (role/radio/checkbox).');
+    await option.click({ timeout: 15_000 });
     return true;
   }
 
   private textInputLocator(): Locator {
-    return this.page.locator(
-      'input[type="text"], input[type="email"], input[type="tel"], input:not([type]), textarea, [contenteditable="true"]',
-    );
+    return this.page.locator(textInputSelector);
+  }
+
+  private async firstEmptyTextInput(): Promise<Locator | null> {
+    const candidates = this.textInputLocator();
+    const count = await candidates.count();
+    for (let i = 0; i < count; i++) {
+      const candidate = candidates.nth(i);
+      const currentValue = await candidate.inputValue({ timeout: 2_000 }).catch(() => '');
+
+      if (await this.looksLikePhoneField(candidate)) {
+        if (currentValue.replace(/\D/g, '').length < 8) return candidate;
+        continue;
+      }
+
+      if (!currentValue.trim()) return candidate;
+    }
+    return null;
+  }
+
+  private async looksLikePhoneField(input: Locator): Promise<boolean> {
+    const type = await input.getAttribute('type', { timeout: 2_000 }).catch(() => null);
+    if (type !== 'tel') return false;
+
+    const label = await this.fieldLabelHints(input);
+    return !label.includes('mail');
+  }
+
+  private async fieldLabelHints(input: Locator): Promise<string> {
+    const attrs = await input
+      .evaluate(
+        (el) => ({
+          name: el.getAttribute('name') ?? '',
+          id: el.id ?? '',
+          placeholder: el.getAttribute('placeholder') ?? '',
+          autocomplete: el.getAttribute('autocomplete') ?? '',
+          ariaLabel: el.getAttribute('aria-label') ?? '',
+        }),
+        undefined,
+        { timeout: 2_000 },
+      )
+      .catch(() => ({ name: '', id: '', placeholder: '', autocomplete: '', ariaLabel: '' }));
+
+    return `${attrs.name} ${attrs.id} ${attrs.placeholder} ${attrs.autocomplete} ${attrs.ariaLabel}`.toLowerCase();
   }
 
   private async fillFirstTextInput(testData: TestData): Promise<boolean> {
-    const input = this.textInputLocator().first();
-    if ((await this.textInputLocator().count()) === 0) return false;
+    const input = await this.firstEmptyTextInput();
+    if (!input) return false;
 
     await input.scrollIntoViewIfNeeded().catch(() => {});
+
+    if (await this.looksLikePhoneField(input)) {
+      await input.click();
+      await input.press('End');
+      await input.pressSequentially(testData.phone, { delay: 50 });
+      await this.waitForContinueEnabled();
+      return true;
+    }
+
     const value = await this.pickValueFor(input, testData);
     await input.fill(value).catch(async () => {
       await input.click();
       await this.page.keyboard.type(value);
     });
-    console.log(`Action: filled first text-like input with tagged value "${value}".`);
     return true;
   }
 
   private async pickValueFor(input: Locator, testData: TestData): Promise<string> {
-    const attrs = await input
-      .evaluate((el) => {
-        const asInput = el as HTMLInputElement;
-        return {
-          type: asInput.type ?? '',
-          name: el.getAttribute('name') ?? '',
-          id: el.id ?? '',
-          placeholder: el.getAttribute('placeholder') ?? '',
-          autocomplete: el.getAttribute('autocomplete') ?? '',
-        };
-      })
-      .catch(() => ({ type: '', name: '', id: '', placeholder: '', autocomplete: '' }));
+    const type = await input.getAttribute('type', { timeout: 2_000 }).catch(() => null);
+    const haystack = `${type ?? ''} ${await this.fieldLabelHints(input)}`;
 
-    const haystack = `${attrs.type} ${attrs.name} ${attrs.id} ${attrs.placeholder} ${attrs.autocomplete}`.toLowerCase();
-
-    if (attrs.type === 'email' || haystack.includes('mail')) return testData.email;
-    if (attrs.type === 'tel' || haystack.includes('phone') || haystack.includes('tel')) return testData.phone;
+    if (type === 'email' || haystack.includes('mail')) return testData.email;
+    if (haystack.includes('phone') || haystack.includes('tel')) return testData.phone;
     return testData.name;
   }
 
-  // Fallback for option cards with no ARIA roles: a container with several children sharing the same tag+class.
   private async clickFirstSiblingGroupOption(): Promise<boolean> {
-    const handle = await this.page.evaluateHandle(() => {
-      const containers = Array.from(document.querySelectorAll('body *'));
+    const attemptsBySignature = Object.fromEntries(this.siblingGroupAttempts);
 
-      for (const container of containers) {
-        const children = Array.from(container.children) as HTMLElement[];
-        if (children.length < 2) continue;
+    const pickHandle = await this.page.evaluateHandle(
+      ({ attemptsBySignature, allElementsSelector, nestedInteractiveSelector }) => {
+        const isRealElement = (el: Element): el is HTMLElement => el instanceof HTMLElement;
 
-        const groups = new Map<string, HTMLElement[]>();
-        for (const child of children) {
-          const signature = `${child.tagName}|${child.className}`;
-          const group = groups.get(signature) ?? [];
-          group.push(child);
-          groups.set(signature, group);
-        }
+        const isClickableLooking = (el: HTMLElement): boolean => {
+          if (['BUTTON', 'A', 'LABEL'].includes(el.tagName)) return true;
+          if (el.getAttribute('role') === 'button') return true;
+          if (el.hasAttribute('tabindex')) return true;
+          return window.getComputedStyle(el).cursor === 'pointer';
+        };
 
-        for (const group of groups.values()) {
-          if (group.length < 2) continue;
+        const containers = Array.from(document.querySelectorAll(allElementsSelector)).filter(isRealElement);
 
-          const candidate = group[0];
-          const style = window.getComputedStyle(candidate);
-          const isVisible =
-            style.display !== 'none' && style.visibility !== 'hidden' && candidate.offsetParent !== null;
-          const hasNestedInteractive = candidate.querySelector('input, textarea, button, a[href]');
+        for (const container of containers) {
+          const children = Array.from(container.children).filter(isRealElement);
+          if (children.length < 2) continue;
 
-          if (isVisible && !hasNestedInteractive) {
-            return candidate;
+          const groups = new Map<string, HTMLElement[]>();
+          for (const child of children) {
+            const signature = `${child.tagName}|${child.getAttribute('class') ?? ''}`;
+            const group = groups.get(signature) ?? [];
+            group.push(child);
+            groups.set(signature, group);
+          }
+
+          for (const [signature, group] of groups) {
+            if (group.length < 2) continue;
+
+            const validTargets: HTMLElement[] = [];
+            for (const candidate of group) {
+              const nestedInteractive = candidate.querySelectorAll(nestedInteractiveSelector);
+
+              let clickTarget: HTMLElement | null = null;
+              if (nestedInteractive.length === 1) {
+                clickTarget = nestedInteractive[0] as HTMLElement;
+              } else if (nestedInteractive.length === 0 && isClickableLooking(candidate)) {
+                clickTarget = candidate;
+              }
+              if (!clickTarget) continue;
+
+              if (clickTarget.textContent?.trim().length === 0) continue;
+
+              const style = window.getComputedStyle(clickTarget);
+              const isVisible =
+                style.display !== 'none' && style.visibility !== 'hidden' && clickTarget.offsetParent !== null;
+
+              if (isVisible) validTargets.push(clickTarget);
+            }
+
+            if (validTargets.length < 2) continue;
+
+            const pickIndex = (attemptsBySignature[signature] ?? 0) % validTargets.length;
+            return { target: validTargets[pickIndex], signature };
           }
         }
-      }
 
-      return null;
-    });
+        return null;
+      },
+      { attemptsBySignature, allElementsSelector, nestedInteractiveSelector },
+    );
 
-    const element = handle.asElement();
+    const signature = await pickHandle.evaluate((pick) => (pick ? pick.signature : null)).catch(() => null);
+    if (!signature) {
+      await pickHandle.dispose();
+      return false;
+    }
+
+    const elementHandle = await pickHandle.evaluateHandle((pick) => (pick as { target: HTMLElement }).target);
+    const element = elementHandle.asElement();
     if (!element) {
-      await handle.dispose();
+      await pickHandle.dispose();
+      await elementHandle.dispose();
       return false;
     }
 
     await element.scrollIntoViewIfNeeded().catch(() => {});
-    await element.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-    await handle.dispose();
-    console.log('Action: clicked first element from a sibling-option group (no ARIA semantics).');
+    await element.click({ timeout: 15_000 }).catch(() => {});
+    this.siblingGroupAttempts.set(signature, (this.siblingGroupAttempts.get(signature) ?? 0) + 1);
+    await pickHandle.dispose();
+    await elementHandle.dispose();
     return true;
   }
 
+  private async waitForContinueEnabled(timeoutMs = 5_000): Promise<void> {
+    await expect(this.continueButtonLocator()).toBeEnabled({ timeout: timeoutMs }).catch(() => {});
+  }
+
+  private continueButtonLocator(): Locator {
+    return this.page.locator(continueButtonSelector).filter({ hasText: continueButtonTextPattern }).first();
+  }
+
   private async clickContinueIfPresent(): Promise<boolean> {
-    const button = this.page
-      .locator('button, [role="button"]')
-      .filter({ hasText: /continue|next|start|далі|продовжити|почати/i })
-      .first();
+    const button = this.continueButtonLocator();
 
-    if (!(await button.isVisible().catch(() => false))) return false;
+    const isVisible = await button.isVisible({ timeout: 500 }).catch(() => false);
+    if (!isVisible) return false;
 
-    await button.click({ timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-    console.log('Action: clicked continue/next button.');
+    const isEnabled = await button.isEnabled({ timeout: 500 }).catch(() => false);
+    if (!isEnabled) return false;
+
+    await button.click({ timeout: 3_000 }).catch(() => {});
     return true;
   }
 }
